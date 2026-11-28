@@ -16,6 +16,8 @@
 
 package com.google.turbine.zip;
 
+// ETM modification: no GC-owned mappings on Windows; close channels if archive parsing fails.
+
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.base.Supplier;
@@ -111,6 +113,7 @@ public final class Zip {
    * directory headers while remaining well below GC humongous allocation thresholds.
    */
   private static final int MMAP_THRESHOLD = 64 * 1024;
+  private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
 
   private static ByteBuffer readFully(FileChannel chan, long offset, int length)
       throws IOException {
@@ -133,8 +136,10 @@ public final class Zip {
    */
   private static ByteBuffer mapOrRead(FileChannel chan, long offset, long length)
       throws IOException {
-    if (length < MMAP_THRESHOLD) {
-      return readFully(chan, offset, (int) length);
+    // A MappedByteBuffer outlives channel.close(), preventing deterministic Windows publication.
+    // Read only the requested central-directory/entry region, not a copy of the complete archive.
+    if (length < MMAP_THRESHOLD || WINDOWS) {
+      return readFully(chan, offset, Math.toIntExact(length));
     }
     return chan.map(MapMode.READ_ONLY, offset, length).order(ByteOrder.LITTLE_ENDIAN);
   }
@@ -195,6 +200,19 @@ public final class Zip {
     public ZipIterable(Path path) throws IOException {
       this.path = path;
       this.chan = FileChannel.open(path, StandardOpenOption.READ);
+      try {
+        this.cd = readCentralDirectory(path, chan);
+      } catch (IOException | RuntimeException | Error failure) {
+        try {
+          chan.close();
+        } catch (IOException close) {
+          failure.addSuppressed(close);
+        }
+        throw failure;
+      }
+    }
+
+    private static ByteBuffer readCentralDirectory(Path path, FileChannel chan) throws IOException {
       // Locate the EOCD
       long size = chan.size();
       if (size < ENDHDR) {
@@ -258,7 +276,7 @@ public final class Zip {
           }
         }
       }
-      this.cd = mapOrRead(chan, eocdOffset - cdsize, cdsize);
+      return mapOrRead(chan, eocdOffset - cdsize, cdsize);
     }
 
     static long zip64cdsize(FileChannel chan, long eocdOffset) throws IOException {

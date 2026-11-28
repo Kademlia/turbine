@@ -16,6 +16,8 @@
 
 package com.google.turbine.parallel;
 
+// ETM modification: each compilation owns its lazy classpath archive readers until all work ends.
+
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static java.util.concurrent.Executors.newFixedThreadPool;
 
@@ -27,7 +29,12 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.turbine.diag.TurbineError;
 import com.google.turbine.diag.TurbineLog;
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -38,6 +45,8 @@ public final class TurbineExecutor implements AutoCloseable {
   private final ListeningExecutorService delegate;
   private final int parallelism;
   private final int minThreshold;
+  private final Deque<Closeable> archives = new ArrayDeque<>();
+  private boolean closed;
 
   TurbineExecutor(ListeningExecutorService delegate, int parallelism, int minThreshold) {
     this.delegate = delegate;
@@ -111,7 +120,7 @@ public final class TurbineExecutor implements AutoCloseable {
               }));
     }
     ImmutableList.Builder<O> builder = ImmutableList.builder();
-    for (var future : futures) {
+    for (ListenableFuture<List<O>> future : futures) {
       builder.addAll(getUnchecked(future));
     }
     return builder.build();
@@ -155,7 +164,7 @@ public final class TurbineExecutor implements AutoCloseable {
               }));
     }
     ImmutableList.Builder<O> builder = ImmutableList.builder();
-    for (var future : futures) {
+    for (ListenableFuture<ChunkResult<O>> future : futures) {
       ChunkResult<O> result = getUnchecked(future);
       log.addAll(result.log());
       builder.addAll(result.results());
@@ -211,10 +220,59 @@ public final class TurbineExecutor implements AutoCloseable {
     }
   }
 
+  /** Lazy entries remain readable through binding, lowering and output, including parallel tasks. */
+  public synchronized <T extends Closeable> T own(T archive) {
+    if (closed) {
+      IllegalStateException failure = new IllegalStateException("Turbine compilation already closed");
+      try {
+        archive.close();
+      } catch (IOException close) {
+        failure.addSuppressed(close);
+      }
+      throw failure;
+    }
+    archives.addFirst(archive);
+    return archive;
+  }
+
+  private synchronized void closeArchives() throws IOException {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    Throwable failure = null;
+    while (!archives.isEmpty()) {
+      try {
+        archives.removeFirst().close();
+      } catch (IOException | RuntimeException | Error close) {
+        if (failure == null) {
+          failure = close;
+        } else if (failure != close) {
+          failure.addSuppressed(close);
+        }
+      }
+    }
+    if (failure instanceof IOException io) {
+      throw io;
+    }
+    if (failure instanceof RuntimeException runtime) {
+      throw runtime;
+    }
+    if (failure instanceof Error error) {
+      throw error;
+    }
+  }
+
   @Override
   public void close() {
-    if (delegate != null) {
-      delegate.close();
+    // Waiting for workers precedes archive close even when compilation or a worker failed.
+    // try-with-resources preserves any worker-close failure and suppresses archive-close failures.
+    try (Closeable ownedArchives = this::closeArchives) {
+      if (delegate != null) {
+        delegate.close();
+      }
+    } catch (IOException failure) {
+      throw new UncheckedIOException("Cannot close Turbine classpath archives", failure);
     }
   }
 }
