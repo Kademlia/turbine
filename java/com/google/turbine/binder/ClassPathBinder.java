@@ -16,6 +16,8 @@
 
 package com.google.turbine.binder;
 
+// ETM modification: register lazy archive readers with their compilation's executor lifetime.
+
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -80,7 +82,7 @@ public final class ClassPathBinder {
               JarResult chunkResult = new JarResult();
               for (Path path : chunk) {
                 try {
-                  bindOneJar(path, env, chunkResult);
+                  bindOneJar(executor, path, env, chunkResult);
                 } catch (IOException e) {
                   throw new UncheckedIOException("error reading " + path, e);
                 }
@@ -188,14 +190,15 @@ public final class ClassPathBinder {
   }
 
   private static void bindOneJar(
-      Path path, Env<ClassSymbol, BytecodeBoundClass> benv, JarResult result) throws IOException {
+      TurbineExecutor executor, Path path, Env<ClassSymbol, BytecodeBoundClass> benv, JarResult result)
+      throws IOException {
     LazyJarPath jarPath = new LazyJarPath(path);
     // The `var _ = x.hashCode()` calls below are intentional: String caches its hash code, and
     // ClassSymbol/ModuleSymbol hash codes delegate to their name. Computing the hashes here, in
     // the parallel per-jar tasks, keeps that work out of the single-threaded merge that builds the
     // maps in bindClasspath.
-    // TODO(cushon): don't leak file descriptors
-    for (Zip.Entry ze : new Zip.ZipIterable(path)) {
+    // BytecodeBoundClass and manifest suppliers read entries after this method returns.
+    for (Zip.Entry ze : executor.own(new Zip.ZipIterable(path))) {
       String name = ze.name();
       if (name.equals("META-INF/MANIFEST.MF")) {
         // If the classpath jar is a header jar, look up the name of the corresponding regular
@@ -212,23 +215,23 @@ public final class ClassPathBinder {
             new ClassSymbol(
                 name.substring(
                     TRANSITIVE_PREFIX.length(), name.length() - TRANSITIVE_SUFFIX.length()));
-        var _ = sym.hashCode();
+        int _ = sym.hashCode();
         result.transitive.add(new BytecodeBoundClass(sym, ze, benv, jarPath));
         continue;
       }
       if (!name.endsWith(".class")) {
-        var _ = name.hashCode();
+        int _ = name.hashCode();
         result.resources.add(ze);
         continue;
       }
       if (name.substring(name.lastIndexOf('/') + 1).equals("module-info.class")) {
         ModuleInfo moduleInfo = BytecodeBinder.bindModuleInfo(jarPath, ze);
-        var _ = moduleInfo.name().hashCode();
+        int _ = moduleInfo.name().hashCode();
         result.modules.add(moduleInfo);
         continue;
       }
       ClassSymbol sym = new ClassSymbol(name.substring(0, name.length() - ".class".length()));
-      var _ = sym.hashCode();
+      int _ = sym.hashCode();
       result.classes.add(new BytecodeBoundClass(sym, ze, benv, jarPath));
     }
   }
